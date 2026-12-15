@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">悬浮词典</string>
+    <string name="accessibility_service_desc">用于读取屏幕上的英文评论以进行划词学习</string>
+</resources>
