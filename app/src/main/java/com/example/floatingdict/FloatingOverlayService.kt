@@ -45,16 +45,19 @@ class FloatingOverlayService : Service() {
     private var ballParams: WindowManager.LayoutParams? = null
     private var cardView: OverlayComposeView? = null
     private var scrimView: View? = null
+    private var cardWindowParams: WindowManager.LayoutParams? = null
 
     // 手指松开时的屏幕绝对坐标，供后续真实取词/定位逻辑使用。
     private val lastReleasePoint = PointF()
 
     // TTS 由服务统一持有，词卡窗口关闭时不释放，避免反复初始化语音引擎。
     private lateinit var ttsManager: TtsManager
-    private val vocabRepository by lazy { VocabRepository.create(this) }
+    private val savedWordRepository by lazy { SavedWordRepository.create(this) }
 
     override fun onCreate() {
         super.onCreate()
+        // 让网络层能读取 SharedPreferences 中保存的 deepseek_api_key。
+        DeepSeekApiClient.initialize(applicationContext)
         windowManager = getSystemService(WindowManager::class.java)
         createNotificationChannel()
         ttsManager = TtsManager(this) { message ->
@@ -328,7 +331,10 @@ class FloatingOverlayService : Service() {
                         startActivity(intent)
                     },
                     onSpeak = { text -> ttsManager.speak(text) },
-                    onSaveWord = { request -> vocabRepository.saveIfAbsent(request) }
+                    onSaveWord = { detail, originalSentence ->
+                        savedWordRepository.saveOrUpdate(detail, originalSentence)
+                    },
+                    onPracticePageActive = { active -> setCardFocusable(active) }
                 )
             }
         }
@@ -336,6 +342,7 @@ class FloatingOverlayService : Service() {
         try {
             windowManager.addView(composeView, cardParams)
             cardView = composeView
+            cardWindowParams = cardParams
         } catch (error: RuntimeException) {
             Log.e(TAG, "添加词卡窗口失败", error)
             hideWordCard()
@@ -343,13 +350,41 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    /**
+     * 第 1 页保持 FLAG_NOT_FOCUSABLE，不抢输入焦点；
+     * 第 2 页需要输入英文，动态移除该标志并加 SOFT_INPUT_ADJUST_PAN，让输入法弹出且不遮挡输入框。
+     * 同时显式补上 FLAG_NOT_TOUCH_MODAL：聚焦后卡片外的触摸仍然交给全屏遮罩处理关闭。
+     */
+    private fun setCardFocusable(focusable: Boolean) {
+        val view = cardView ?: return
+        val params = cardWindowParams ?: return
+        if (focusable) {
+            params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+        } else {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+        }
+        if (view.isAttachedToWindow) {
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "更新词卡窗口焦点失败", error)
+            }
+        }
+    }
+
     private fun hideWordCard() {
+        // 移除窗口前先恢复非焦点标志，避免输入法或窗口焦点残留。
+        setCardFocusable(false)
         cardView?.let { view ->
             if (view.isAttachedToWindow) {
                 windowManager.removeView(view)
             }
             cardView = null
         }
+        cardWindowParams = null
         scrimView?.let { view ->
             if (view.isAttachedToWindow) {
                 windowManager.removeView(view)

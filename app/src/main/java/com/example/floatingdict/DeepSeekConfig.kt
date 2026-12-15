@@ -9,7 +9,8 @@ object DeepSeekConfig {
     const val CHAT_COMPLETIONS_PATH = "chat/completions"
     const val MODEL_NAME = "deepseek-chat"
     const val CONNECT_TIMEOUT_SEC = 15L
-    const val READ_TIMEOUT_SEC = 30L
+    // 整句分析一次要返回 2~4 个完整词条，JSON 体积较大，读超时放宽到 60 秒减少误判失败。
+    const val READ_TIMEOUT_SEC = 60L
     const val WRITE_TIMEOUT_SEC = 15L
 
     // 词卡与主界面共用同一条提示，保证用户看到的配置指引完全一致。
