@@ -29,7 +29,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -76,6 +81,8 @@ class CetPracticeController {
     private val lock = Any()
     private val sessions = LinkedHashMap<String, CetWordSession>()
     private val inFlightWords = HashSet<String>()
+    // 最近使用过的句式类型（会话级记录，最多保留最近 5 次），用于连续出题去重。
+    private val recentSentencePatterns = ArrayDeque<String>()
 
     fun sessionFor(word: String): CetWordSession? {
         val key = normalizeWordKey(word)
@@ -114,7 +121,9 @@ class CetPracticeController {
         session.isLoading = true
         scope.launch {
             try {
-                val challenge = DeepSeekApiClient.generateCetSentenceChallenge(key)
+                // 每次真正发起出题请求（含换一题、失败重试）都重新挑选一个近期未使用的句式类型。
+                val pattern = pickNextSentencePattern()
+                val challenge = DeepSeekApiClient.generateCetSentenceChallenge(key, pattern)
                 synchronized(lock) {
                     // 请求期间用户又点了换一题：旧轮次结果直接丢弃，不覆盖缓存。
                     if (session.refreshToken == token) {
@@ -197,7 +206,24 @@ class CetPracticeController {
         synchronized(lock) {
             sessions.clear()
             inFlightWords.clear()
+            recentSentencePatterns.clear()
         }
+    }
+
+    /**
+     * 从“最近 5 次未使用过”的句式类型里随机选一个并记入最近使用记录；
+     * 池子不够（候选为空）时放开限制，从整个池子随机选。
+     */
+    private fun pickNextSentencePattern(): String = synchronized(lock) {
+        val pool = DeepSeekApiClient.CET_SENTENCE_PATTERNS
+        val candidates = pool.filter { it !in recentSentencePatterns }
+        val source = if (candidates.isNotEmpty()) candidates else pool
+        val picked = source.random()
+        recentSentencePatterns.addLast(picked)
+        while (recentSentencePatterns.size > RECENT_SENTENCE_PATTERN_LIMIT) {
+            recentSentencePatterns.removeFirst()
+        }
+        picked
     }
 
     private fun tryBeginLoad(key: String): Boolean = synchronized(lock) {
@@ -220,6 +246,9 @@ class CetPracticeController {
 }
 
 private fun normalizeWordKey(word: String): String = word.trim().lowercase()
+
+// 最近使用句式类型的保留数量：至少保留最近 5 次，保证新选类型与最近 5 次不重复。
+private const val RECENT_SENTENCE_PATTERN_LIMIT = 5
 
 /**
  * 四六级单目标词造句实战面板：悬浮词卡第 2 页与主界面 Tab 2 共用。
@@ -481,19 +510,58 @@ fun CetPracticePanel(
 
 @Composable
 private fun CetEvaluationCard(evaluation: CetEvaluation) {
-    // 第 2 页悬浮窗高度有限，教练点评默认展开但支持一键收起，长文由页面滚动容器承接。
-    var feedbackExpanded by remember(evaluation) { mutableStateOf(true) }
-    val hasDetailedFeedback = evaluation.feedbackHighlight.isNotBlank() ||
-        evaluation.feedbackImprovement.isNotBlank() ||
-        evaluation.feedbackNextTip.isNotBlank()
-
+    // 反馈分区：总分 / 翻译起来像（含要点）/ 修正版 / 满分例句 / 一句话总结（缺失时隐藏）。
+    // 悬浮窗第 2 页高度有限，长文由外层 verticalScroll 承接，这里只保持紧凑段落间距。
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         CetHintBlock(
-            title = "目标词用法检查",
+            title = "总分：",
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        ) {
+            Text(
+                text = "${evaluation.totalScore} / 10",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "意思 ${evaluation.meaningScore}/4 | 逻辑 ${evaluation.logicScore}/3 | 地道 ${evaluation.naturalScore}/3",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        }
+
+        CetHintBlock(title = "翻译起来像：") {
+            Text(
+                text = evaluation.literalReading,
+                style = MaterialTheme.typography.bodyMedium,
+                lineHeight = 22.sp
+            )
+            evaluation.literalNotes.forEach { note ->
+                Text(
+                    text = "· $note",
+                    modifier = Modifier.padding(top = 6.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 20.sp
+                )
+            }
+        }
+
+        CetHintBlock(title = "修正版：") {
+            BoldMarkedText(
+                text = evaluation.corrected,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+
+        CetHintBlock(
+            title = "满分例句：",
             containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
         ) {
             Text(
-                text = evaluation.targetWordCheck,
+                text = evaluation.modelAnswer,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -501,67 +569,53 @@ private fun CetEvaluationCard(evaluation: CetEvaluation) {
             )
         }
 
-        if (hasDetailedFeedback) {
-            CetHintBlock(title = "教练详细点评") {
-                OutlinedButton(
-                    onClick = { feedbackExpanded = !feedbackExpanded },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = if (feedbackExpanded) "收起点评" else "展开点评",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-                if (feedbackExpanded) {
-                    CoachFeedbackPoint(label = "1. 亮点肯定", content = evaluation.feedbackHighlight)
-                    CoachFeedbackPoint(label = "2. 改进解析", content = evaluation.feedbackImprovement)
-                    CoachFeedbackPoint(label = "3. 下次小建议", content = evaluation.feedbackNextTip)
-                }
+        if (evaluation.summary.isNotBlank()) {
+            CetHintBlock(title = "一句话总结：") {
+                Text(
+                    text = evaluation.summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    lineHeight = 22.sp
+                )
             }
-        }
-
-        CetHintBlock(title = "保底微调版") {
-            Text(
-                text = evaluation.minimalFix,
-                style = MaterialTheme.typography.bodyMedium,
-                lineHeight = 22.sp
-            )
-        }
-        CetHintBlock(
-            title = "四六级高分参考译文",
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-        ) {
-            Text(
-                text = evaluation.cetReference,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 22.sp
-            )
         }
     }
 }
 
+/**
+ * 渲染修正版里的 **加粗** 标记：保留原字符串，只把成对 ** 之间的内容设为粗体，
+ * 遗漏闭合标记时按普通文本展示剩余内容，避免吞字。
+ */
 @Composable
-private fun CoachFeedbackPoint(label: String, content: String) {
-    if (content.isBlank()) return
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = content,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            lineHeight = 20.sp
-        )
+private fun BoldMarkedText(text: String, style: TextStyle) {
+    val annotated = remember(text) { buildBoldMarkedString(text) }
+    Text(
+        text = annotated,
+        style = style,
+        lineHeight = 22.sp
+    )
+}
+
+private fun buildBoldMarkedString(raw: String): AnnotatedString = buildAnnotatedString {
+    var index = 0
+    while (index < raw.length) {
+        val start = raw.indexOf("**", index)
+        if (start < 0) {
+            append(raw.substring(index))
+            break
+        }
+        append(raw.substring(index, start))
+        val end = raw.indexOf("**", start + 2)
+        if (end < 0) {
+            append(raw.substring(start))
+            break
+        }
+        val boldPart = raw.substring(start + 2, end)
+        if (boldPart.isNotEmpty()) {
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(boldPart)
+            }
+        }
+        index = end + 2
     }
 }
 

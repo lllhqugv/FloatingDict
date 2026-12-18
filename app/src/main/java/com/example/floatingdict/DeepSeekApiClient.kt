@@ -1,6 +1,7 @@
 package com.example.floatingdict
 
 import android.content.Context
+import android.util.Log
 import android.util.LruCache
 import com.google.gson.Gson
 import com.google.gson.JsonArray
@@ -41,28 +42,37 @@ data class CommentAnalysisResult(
 
 /**
  * 四六级单目标词造句题目（与 TikTok 语境无关，仅围绕目标词出题）。
+ * sentencePattern 记录本次实际使用的句式类型，缺省为空串以兼容模型漏字段。
  */
 data class CetSentenceChallenge(
     val chineseSentence: String,
     val targetWord: String,
     val vocabHint: List<String>,
-    val structureHint: String
+    val structureHint: String,
+    val sentencePattern: String = ""
 )
 
 /**
- * 四六级造句批改结果：目标词用法检查 + 保底微调版 + 高分参考译文 + 教练详细点评。
+ * 四六级造句批改结果（英语造句私教模式）。
  *
- * 教练点评拆成“亮点肯定 / 改进解析 / 下次小建议”三个独立字段，默认值为空字符串，
- * 这样旧缓存或模型漏字段时 UI 仍可安全渲染。
+ * 对应固定展示项：总分（意思 + 逻辑 + 地道三项分档得分相加）、
+ * “翻译起来像”（逐字回译 + 1~3 条极短要点）、修正版（改动处带 **加粗** 标记）、
+ * 满分例句与一句话总结。各项均为纯文本字段，模型漏字段时由解析层做空值兜底（summary 缺失为空串），
+ * UI 可安全渲染。
  */
 data class CetEvaluation(
-    val targetWordCheck: String,
-    val minimalFix: String,
-    val cetReference: String,
-    val feedbackHighlight: String = "",
-    val feedbackImprovement: String = "",
-    val feedbackNextTip: String = ""
-)
+    val meaningScore: Int,
+    val logicScore: Int,
+    val naturalScore: Int,
+    val literalReading: String,
+    val literalNotes: List<String>,
+    val corrected: String,
+    val modelAnswer: String,
+    val summary: String = ""
+) {
+    // 总分由三项分档得分相加，避免模型给出一致性存疑的额外总分字段。
+    val totalScore: Int get() = meaningScore + logicScore + naturalScore
+}
 
 /**
  * 面向 UI 的统一错误类型：message 已是可直接展示的中文原因，UI 只需要提供“重试”。
@@ -79,6 +89,7 @@ class DeepSeekApiException(message: String) : Exception(message)
  */
 object DeepSeekApiClient {
 
+    private const val TAG = "DeepSeekApiClient"
     private const val MAX_KEY_WORDS = 4
     private const val MAX_OTHER_MEANINGS = 3
     private const val WORD_CACHE_MAX_ENTRIES = 100
@@ -133,33 +144,73 @@ object DeepSeekApiClient {
             "$WORD_DETAIL_JSON_SPEC。" +
             "要求：word 原样返回目标单词或短语；$WORD_DETAIL_REQUIREMENTS"
 
-    private const val CET_CHALLENGE_SYSTEM_PROMPT =
-        "你是大学英语四六级（CET-4/CET-6）翻译命题老师。请只围绕用户传入的单一目标单词 targetWord 出一道汉译英题，" +
-            "不要结合 TikTok 评论语境、网络热梗或口语俚语。题干必须是四六级真题翻译水准的规范中文句子：" +
-            "约 15 到 25 个汉字，取材于常见社会现象、校园生活、文化科技或观点表达，" +
-            "包含自然的从句、转折或固定搭配，并确保翻译时必须且能够自然地用上 targetWord。" +
-            "只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外解释。JSON 结构必须严格为：" +
-            "{\"chineseSentence\":\"中文题目\"," +
-            "\"targetWord\":\"目标单词\"," +
-            "\"vocabHint\":[\"除目标词外的辅助核心词汇或短语1\",\"辅助核心词汇或短语2\"]," +
-            "\"structureHint\":\"按英文顺译语序拆分的语序骨架提示，用 ... 表示待填成分\"}。" +
-            "要求：vocabHint 给出除目标词外 2 到 3 个辅助核心词汇或短语提示；" +
-            "structureHint 用英文语序骨架展示句子结构，例如 Some people believe that ... while others argue that ...。"
+    // 出题句式类型池：由调用方随机挑选近期未使用的类型，通过 user prompt 传给模型以强制句式多样化。
+    val CET_SENTENCE_PATTERNS: List<String> = listOf(
+        "单句陈述",
+        "因果关系",
+        "转折关系",
+        "条件关系",
+        "时间从句",
+        "定语修饰",
+        "比较关系",
+        "并列关系",
+        "目的关系",
+        "让步关系",
+        "观点表达",
+        "现象描述",
+        "建议呼吁",
+        "定义解释",
+        "过程步骤",
+        "举例说明"
+    )
 
+    private const val CET_CHALLENGE_SYSTEM_PROMPT =
+        "你是大学英语四六级（CET-4/CET-6）翻译命题老师。请只围绕用户传入的单一目标单词 targetWord 出一道汉译英题，不要结合 TikTok 评论语境、网络热梗或口语俚语。题干必须是四六级真题翻译水准的规范中文句子：约 15 到 25 个汉字，取材于常见社会现象、校园生活、文化科技或观点表达，包含自然的从句、转折或固定搭配，并确保翻译时必须且能够自然地用上 targetWord。\n" +
+            "\n" +
+            "【句式多样性硬性要求】\n" +
+            "1. 必须严格按照 user prompt 里给出的“本次句式类型”来出题，不得换成其他类型。\n" +
+            "2. 禁止连续使用“现在很多年轻人……直到……”“随着……越来越多的人……”“……，结果……”这类“现象+结果/转折”两段式模板，除非本次句式类型明确要求。\n" +
+            "3. 不得套用固定开头：禁止“现在很多年轻人”“随着科技的发展”“在我们的日常生活中”“众所周知”等高频开头，除非本次句式类型明确需要。\n" +
+            "4. 句子结构要有变化：不要每次都“主语+谓语+宾语+从句”一种骨架；要按本次句式类型调整语序、从句位置、连接方式。\n" +
+            "5. 题干要自然、像真题，不要为了用目标词硬塞。\n" +
+            "\n" +
+            "只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外解释。JSON 结构必须严格为：\n" +
+            "{\"chineseSentence\":\"中文题目\",\"targetWord\":\"目标单词\",\"sentencePattern\":\"本次实际使用的句式类型\",\"vocabHint\":[\"除目标词外的辅助核心词汇或短语1\",\"辅助核心词汇或短语2\"],\"structureHint\":\"按英文顺译语序拆分的语序骨架提示，用 ... 表示待填成分\"}\n" +
+            "\n" +
+            "要求：\n" +
+            "- vocabHint 给出除目标词外 2 到 3 个辅助核心词汇或短语提示。\n" +
+            "- structureHint 用英文语序骨架展示句子结构，例如 Some people believe that ... while others argue that ...。\n" +
+            "- sentencePattern 必须与 user prompt 给的“本次句式类型”一致。"
+
+    // 造句批改使用固定教师提示词：不拼接任何动态内容，保证每次请求的 system 前缀完全一致，
+    // 以利于 DeepSeek 上下文前缀缓存；目标词/题目/学生答案只放在 user prompt。
     private const val CET_EVALUATE_SYSTEM_PROMPT =
-        "你是一位耐心、专业的中文英语学习教练，负责批改大学英语四六级（CET-4/CET-6）汉译英练习。" +
-            "请以鼓励为主、讲解具体的方式批改用户针对给定中文题目写出的英文翻译，重点检查目标单词 targetWord 是否使用正确、地道，" +
-            "同时兼顾语法、时态、语序、搭配与书面表达。不要只说“正确/错误”，要给出原因和可执行的改法。" +
-            "只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外解释。JSON 结构必须严格为：" +
-            "{\"targetWordCheck\":\"目标词用法检查：明确判断目标词在用户译文中的使用是否正确，" +
-            "逐项说明词性、固定搭配、主谓一致或上下文逻辑是否恰当，并给出简短理由（2 到 3 句中文）\"," +
-            "\"minimalFix\":\"保底微调版：尽量保留用户原本的选词与句型结构，只修正语法、时态、单复数、介词或搭配瑕疵，输出一句完整自然的英文\"," +
-            "\"cetReference\":\"四六级高分参考译文：符合四六级翻译高分标准的自然书面英文表达，必要时可在译文后用中文补充 1 个常见地道替换句型\"," +
-            "\"detailedFeedback\":{\"highlight\":\"亮点肯定：具体指出用户这句译文里写得自然、准确或有想法的地方，1 到 2 句中文\"," +
-            "\"improvement\":\"改进解析：具体说明哪里存在语法、语序、词性或搭配偏差，以及为什么这样改更符合英文习惯，2 到 3 句中文\"," +
-            "\"nextTip\":\"下次小建议：给出一句简短、可落地的练习或改写建议，语气温和不打击积极性\"}}。" +
-            "要求：所有点评使用中文，minimalFix 与 cetReference 主体必须为完整英文句子；" +
-            "字段内容要具体、有层次，避免“正确/错误/很好”之类敷衍结论。"
+        "你是英语造句批改老师。输入：目标单词 + 中文题目 + 学生英文。用中文批改，只输出 JSON。\n" +
+            "\n" +
+            "检查重点：时态、拼写、主谓、介词、-ed/-ing、单复数、双动词、be/助动词、very、冠词、三单、比较级、连词冲突、逗号句、there be、代词、固定搭配、非谓语、情态动词、缺主语、标点、时间介词、完成时、被动、从句语序、主将从现、冗余直译。\n" +
+            "\n" +
+            "规则：\n" +
+            "1. 禁用语法术语，例如“一般过去时、及物动词、过去分词、定语从句、宾语补足语、主谓一致、介词搭配、非谓语动词、形容词性物主代词”等专业词。\n" +
+            "2. 不用空洞文学比喻，直接说词的真实功能、空间画面或时间感。\n" +
+            "3. 从左到右逐字回译，写成“翻译起来像：……”，把时间感断开、主语变歪、动作撞车、逻辑重复、空间穿帮、单复数裸奔、助动词缺失演出来；不要写“老外读起来像”。\n" +
+            "4. 不要输出“老外更常这么说”等额外废话。\n" +
+            "5. 评分：意思传达 0-4，逻辑正确 0-3，地道度 0-3；总分由界面相加。严格扣分，重点抓最明显错误。\n" +
+            "\n" +
+            "只输出 JSON：\n" +
+            "{\"meaningScore\":0-4整数,\"logicScore\":0-3整数,\"naturalScore\":0-3整数,\"literalReading\":\"翻译起来像：……的逐字回译\",\"literalNotes\":[\"1-3条极短要点，点出错词真实功能/空间画面及怎么改\"],\"corrected\":\"修正版，保留原句骨架只改错处，改动处用**加粗**；无需修改写‘无需修改’\",\"modelAnswer\":\"满分例句\",\"summary\":\"一句话总结，抓最核心1-2个错误点\"}\n" +
+            "\n" +
+            "字段要求：\n" +
+            "- literalReading 与 literalNotes 用大白话，禁语法术语。\n" +
+            "- literalReading 必须写成“翻译起来像：……”，不要写“老外读起来像……”。\n" +
+            "- literalNotes 最多 3 条，每条要短。\n" +
+            "- corrected 与 modelAnswer 必须是完整英文句子。\n" +
+            "- corrected 只改错处，保留原句骨架，改动处用 **加粗** 标出。\n" +
+            "- summary 用一句中文，抓最核心 1-2 个错误点，不要重复 literalNotes 的完整内容。\n" +
+            "- 除上述字段外不要输出任何内容。\n" +
+            "\n" +
+            "特殊情况：全对时 literalNotes 返回 []，corrected 写“无需修改”，summary 写一句确认全对的话。用了拼音或空着时按中文意图补全，corrected 里用 **加粗** 标出补的词。\n" +
+            "\n" +
+            "现在请按以上规则批改我接下来发给你的“目标单词 + 中文题目 + 我写的英文”。只输出 JSON，不要额外解释。"
 
     /**
      * 在 Application/Service 启动时注入 Context，供读取 SharedPreferences 中的 API Key 使用。
@@ -236,27 +287,43 @@ object DeepSeekApiClient {
 
     /**
      * 四六级单目标词造句出题：只围绕 targetWord 生成规范中文题干、词汇包与英文语序骨架。
+     * sentencePattern 由调用方从句式池中挑选并传入 user prompt，强制模型按指定句式出题。
      */
     suspend fun generateCetSentenceChallenge(
         targetWord: String,
+        sentencePattern: String = "",
         apiKey: String = resolveApiKey()
     ): CetSentenceChallenge = withContext(Dispatchers.IO) {
+        val pattern = sentencePattern.trim()
+        val userPrompt = "目标单词：${targetWord.trim()}" +
+            if (pattern.isNotEmpty()) "\n本次句式类型：$pattern" else ""
         val content = requestChatCompletion(
             apiKey = apiKey,
             systemPrompt = CET_CHALLENGE_SYSTEM_PROMPT,
-            userPrompt = "目标单词：${targetWord.trim()}"
+            userPrompt = userPrompt
         )
         val json = parseContentAsJson(content)
-        CetSentenceChallenge(
+        parseCetSentenceChallenge(json, fallbackTargetWord = targetWord)
+    }
+
+    // 兼容解析出题结果：sentencePattern 接受常见别名，缺失时返回空串，其余字段逻辑与兜底保持不变。
+    private fun parseCetSentenceChallenge(
+        json: JsonObject,
+        fallbackTargetWord: String
+    ): CetSentenceChallenge {
+        return CetSentenceChallenge(
             chineseSentence = json.requireString("chineseSentence"),
-            targetWord = json.optTrimmedString("targetWord").ifBlank { targetWord.trim() },
+            targetWord = json.optTrimmedString("targetWord").ifBlank { fallbackTargetWord.trim() },
             vocabHint = json.stringList("vocabHint"),
-            structureHint = json.requireString("structureHint")
+            structureHint = json.requireString("structureHint"),
+            sentencePattern = json.firstNonBlankString(
+                listOf("sentencePattern", "pattern", "句式类型")
+            )
         )
     }
 
     /**
-     * 四六级造句批改：重点点评目标词用法，并给出保底微调版与高分参考译文。
+     * 四六级造句批改：按“造句私教”规则返回三项分档得分、逐字回译要点、修正版与满分例句。
      */
     suspend fun evaluateCetTranslation(
         targetWord: String,
@@ -276,42 +343,42 @@ object DeepSeekApiClient {
     }
 
     /**
-     * 兼容解析批改结果：核心字段接受常见别名并做空值兜底，教练点评支持嵌套对象、
-     * 顶层平铺字段或整段字符串三种形态，模型细微调整表述时也不会崩溃。
+     * 兼容解析批改结果：得分按分档范围裁剪，文本字段接受常见别名并做空值兜底，
+     * 模型漏字段、字段改名或要点返回数组/整段字符串时都不会崩溃。
      */
     private fun parseCetEvaluation(json: JsonObject, userEnglish: String): CetEvaluation {
-        val feedbackObj = json.objOrNull("detailedFeedback")
-            ?: json.objOrNull("feedback")
-            ?: json.objOrNull("coachFeedback")
-        val flatFeedback = json.firstNonBlankString(listOf("detailedFeedback", "feedback"))
-
-        val highlight = feedbackObj
-            ?.firstNonBlankString(listOf("highlight", "strength", "goodPoints", "亮点肯定"))
-            .orEmpty()
-            .ifBlank { json.firstNonBlankString(listOf("highlight", "feedbackHighlight", "亮点肯定")) }
-        val improvement = feedbackObj
-            ?.firstNonBlankString(listOf("improvement", "analysis", "improvements", "改进解析"))
-            .orEmpty()
-            .ifBlank { json.firstNonBlankString(listOf("improvement", "feedbackImprovement", "改进解析")) }
-            .ifBlank { flatFeedback }
-        val nextTip = feedbackObj
-            ?.firstNonBlankString(listOf("nextTip", "suggestion", "tip", "下次小建议"))
-            .orEmpty()
-            .ifBlank { json.firstNonBlankString(listOf("nextTip", "feedbackNextTip", "suggestion", "下次小建议")) }
+        val meaningScore = json.optIntInRange(
+            listOf("meaningScore", "meaning", "scoreMeaning", "意思传达"),
+            min = 0, max = 4
+        )
+        val logicScore = json.optIntInRange(
+            listOf("logicScore", "logic", "scoreLogic", "逻辑正确"),
+            min = 0, max = 3
+        )
+        val naturalScore = json.optIntInRange(
+            listOf("naturalScore", "naturalness", "scoreNatural", "表达地道"),
+            min = 0, max = 3
+        )
 
         return CetEvaluation(
-            targetWordCheck = json.firstNonBlankString(
-                listOf("targetWordCheck", "targetWordUsage", "targetWordEvaluation", "目标词用法检查")
-            ).ifBlank { "暂未获取到目标词用法检查结果，请点击重试。" },
-            minimalFix = json.firstNonBlankString(
-                listOf("minimalFix", "minimalRevision", "保底微调版")
-            ).ifBlank { userEnglish.ifBlank { "暂未获取到保底微调版，请点击重试。" } },
-            cetReference = json.firstNonBlankString(
-                listOf("cetReference", "referenceTranslation", "四六级高分参考译文")
-            ).ifBlank { "暂未获取到高分参考译文，请点击重试。" },
-            feedbackHighlight = highlight,
-            feedbackImprovement = improvement,
-            feedbackNextTip = nextTip
+            meaningScore = meaningScore,
+            logicScore = logicScore,
+            naturalScore = naturalScore,
+            literalReading = json.firstNonBlankString(
+                listOf("literalReading", "literalBackTranslation", "literalTranslation", "逐字回译")
+            ).ifBlank { "暂未获取到逐字回译，请点击重试。" },
+            literalNotes = json.stringListOrSingle(
+                listOf("literalNotes", "literalIssues", "notes", "points", "要点")
+            ).take(3),
+            corrected = json.firstNonBlankString(
+                listOf("corrected", "correctedVersion", "minimalFix", "修正版")
+            ).ifBlank { userEnglish.ifBlank { "暂未获取到修正版，请点击重试。" } },
+            modelAnswer = json.firstNonBlankString(
+                listOf("modelAnswer", "modelSentence", "cetReference", "满分例句")
+            ).ifBlank { "暂未获取到满分例句，请点击重试。" },
+            summary = json.firstNonBlankString(
+                listOf("summary", "oneLineSummary", "一句话总结")
+            )
         )
     }
 
@@ -321,6 +388,45 @@ object DeepSeekApiClient {
             if (value.isNotEmpty()) return value
         }
         return ""
+    }
+
+    private fun JsonObject.optIntOrZero(key: String): Int {
+        val element = get(key) ?: return 0
+        if (!element.isJsonPrimitive) return 0
+        return element.asString.trim().toIntOrNull() ?: 0
+    }
+
+    // 得分字段兼容“3”“3 分”“3/4”等写法，超出分档范围时裁剪到合法区间。
+    private fun JsonObject.optIntInRange(keys: List<String>, min: Int, max: Int): Int {
+        for (key in keys) {
+            val element = get(key) ?: continue
+            if (!element.isJsonPrimitive) continue
+            val raw = element.asString.trim()
+            val value = raw.toIntOrNull()
+                ?: Regex("-?\\d+").find(raw)?.value?.toIntOrNull()
+                ?: continue
+            return value.coerceIn(min, max)
+        }
+        return 0
+    }
+
+    // 要点字段既可能是字符串数组，也可能被模型拼成一段带换行的字符串，两种形态都兼容。
+    private fun JsonObject.stringListOrSingle(keys: List<String>): List<String> {
+        for (key in keys) {
+            val element = get(key) ?: continue
+            if (element.isJsonArray) {
+                val items = stringList(key)
+                if (items.isNotEmpty()) return items
+            } else if (element.isJsonPrimitive) {
+                val raw = element.asString.trim()
+                if (raw.isNotEmpty()) {
+                    return raw.split('\n')
+                        .map { it.trim().trimStart('·', '-', '•', '*', ' ').trim() }
+                        .filter { it.isNotEmpty() }
+                }
+            }
+        }
+        return emptyList()
     }
 
     private fun buildCacheKey(word: String, fullSentence: String): String {
@@ -370,7 +476,26 @@ object DeepSeekApiClient {
             if (bodyText.isBlank()) {
                 throw DeepSeekApiException("DeepSeek 返回内容为空，请重试")
             }
+            logUsageIfPresent(bodyText)
             return extractMessageContent(bodyText)
+        }
+    }
+
+    // 仅记录 token 用量用于调试统计，绝不输出请求头或 API Key；解析失败不影响正常业务。
+    private fun logUsageIfPresent(rawBody: String) {
+        try {
+            val root = JsonParser.parseString(rawBody).asJsonObject
+            val usage = root.objOrNull("usage") ?: return
+            Log.d(
+                TAG,
+                "usage prompt_tokens=${usage.optIntOrZero("prompt_tokens")}, " +
+                    "completion_tokens=${usage.optIntOrZero("completion_tokens")}, " +
+                    "total_tokens=${usage.optIntOrZero("total_tokens")}, " +
+                    "prompt_cache_hit_tokens=${usage.optIntOrZero("prompt_cache_hit_tokens")}, " +
+                    "prompt_cache_miss_tokens=${usage.optIntOrZero("prompt_cache_miss_tokens")}"
+            )
+        } catch (error: Exception) {
+            // usage 只用于调试统计，缺失或格式异常时直接忽略。
         }
     }
 
