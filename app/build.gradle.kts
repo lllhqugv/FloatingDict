@@ -30,8 +30,8 @@ android {
         applicationId = "com.example.floatingdict"
         minSdk = 36
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "3.0"
 
         buildConfigField("String", "DEEPSEEK_API_KEY", deepSeekApiKeyLiteral)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

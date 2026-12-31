@@ -1,8 +1,14 @@
 package com.example.floatingdict
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
+import android.os.Bundle
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -12,14 +18,15 @@ import kotlin.math.hypot
 /**
  * 无障碍抓词服务。
  *
- * 只负责读取目标应用窗口中的文本节点，并按屏幕坐标找出用户松手位置的评论文本。
- * 不处理点击、不修改其他应用内容。
+ * 负责读取目标应用窗口中的文本节点：按屏幕坐标找出用户松手位置的评论文本；
+ * 以及按用户轻点悬浮球读取当前聚焦输入框文本，或在用户确认后把修正版写回该输入框。
  */
 class CommentAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        Log.i(TAG, "onServiceConnected: 无障碍服务已连接")
     }
 
     // 事件回调保持空实现：节点遍历只在用户松手取词时触发，避免高频事件造成无谓耗电。
@@ -28,6 +35,8 @@ class CommentAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
+        // 系统解绑（用户关闭开关、系统清理或重新绑定）时记录日志，便于区分“被系统杀”与“App 崩溃”。
+        Log.w(TAG, "onUnbind: 无障碍服务被系统解绑（可能被系统清理或用户关闭开关）")
         // 系统关闭无障碍服务后立即断开静态引用，避免持有已销毁的 Service。
         if (instance === this) {
             instance = null
@@ -36,6 +45,7 @@ class CommentAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        Log.i(TAG, "onDestroy: 无障碍服务销毁")
         if (instance === this) {
             instance = null
         }
@@ -156,6 +166,79 @@ class CommentAccessibilityService : AccessibilityService() {
         return hypot(distanceX, distanceY)
     }
 
+    private fun getFocusedInputTextInternal(): String? {
+        return withFocusedEditableNode { node -> node.text?.toString() }
+    }
+
+    private fun setFocusedInputTextInternal(text: String): Boolean {
+        return withFocusedEditableNode { node ->
+            val setTextArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            val textApplied = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
+            if (textApplied) {
+                // 写回后把光标移到句尾，方便用户继续输入或直接发送；个别 App 不支持选区操作，忽略其结果。
+                val selectionArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs)
+            }
+            textApplied
+        } ?: false
+    }
+
+    /**
+     * 找到当前聚焦的可编辑输入框并对其执行操作。
+     * 优先用系统 FOCUS_INPUT 直接命中；部分 App 不暴露该焦点，再在应用窗口内限深遍历兜底。
+     * 节点是系统跨进程包装对象，取出后必须回收（API 33+ 回收为空操作）。
+     */
+    private fun <T> withFocusedEditableNode(block: (AccessibilityNodeInfo) -> T): T? {
+        val rootNode = resolveTargetRootNode() ?: return null
+        return try {
+            val focusedNode = try {
+                rootNode.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (error: Exception) {
+                null
+            }
+            if (focusedNode != null) {
+                try {
+                    if (focusedNode.isEditable) {
+                        return block(focusedNode)
+                    }
+                } finally {
+                    recycleNode(focusedNode)
+                }
+            }
+            findFocusedEditableInTree(rootNode, IntArray(1), block)
+        } finally {
+            recycleNode(rootNode)
+        }
+    }
+
+    // 遍历上限复用 MAX_TRAVERSED_NODES，避免极端页面拖慢悬浮球轻点响应。
+    private fun <T> findFocusedEditableInTree(
+        node: AccessibilityNodeInfo,
+        traversed: IntArray,
+        block: (AccessibilityNodeInfo) -> T
+    ): T? {
+        if (traversed[0] >= MAX_TRAVERSED_NODES) return null
+        traversed[0]++
+        if (node.isEditable && node.isFocused) {
+            return block(node)
+        }
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            val result = try {
+                findFocusedEditableInTree(child, traversed, block)
+            } finally {
+                recycleNode(child)
+            }
+            if (result != null) return result
+        }
+        return null
+    }
+
     @Suppress("DEPRECATION")
     private fun recycleNode(node: AccessibilityNodeInfo?) {
         node?.recycle()
@@ -167,6 +250,7 @@ class CommentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "CommentAccessibilityService"
         private const val MIN_TEXT_LENGTH = 3
         private const val MAX_TRAVERSED_NODES = 1500
         private const val HORIZONTAL_TOLERANCE_PX = 80f
@@ -194,12 +278,67 @@ class CommentAccessibilityService : AccessibilityService() {
         @Volatile
         private var instance: CommentAccessibilityService? = null
 
+        /**
+         * 读取系统无障碍开关：检查 ENABLED_ACCESSIBILITY_SERVICES 中是否包含本服务。
+         * 不依赖静态 instance，避免“开关已开但服务暂未连上”被误判为未开启而引导用户重开。
+         */
         @JvmStatic
-        fun isServiceEnabled(): Boolean = instance != null
+        fun isServiceEnabled(context: Context): Boolean {
+            val enabledServices = try {
+                Settings.Secure.getString(
+                    context.applicationContext.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                )
+            } catch (error: Exception) {
+                Log.e(TAG, "读取无障碍开关失败", error)
+                null
+            } ?: return false
+
+            val expected = ComponentName(context.applicationContext, CommentAccessibilityService::class.java)
+            val splitter = TextUtils.SimpleStringSplitter(':')
+            splitter.setString(enabledServices)
+            while (splitter.hasNext()) {
+                val component = ComponentName.unflattenFromString(splitter.next())
+                if (component != null && component == expected) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        @JvmStatic
+        fun isConnected(): Boolean = instance != null
+
+        /**
+         * 三态：开关未开 / 开关已开但服务尚未连接 / 已连接。
+         * 开关开启到 onServiceConnected 之间通常有短暂延迟，期间应提示“正在连接”而不是引导重开。
+         */
+        @JvmStatic
+        fun getServiceState(context: Context): AccessibilityServiceState {
+            if (!isServiceEnabled(context)) {
+                return AccessibilityServiceState.DISABLED
+            }
+            return if (isConnected()) {
+                AccessibilityServiceState.CONNECTED
+            } else {
+                AccessibilityServiceState.CONNECTING
+            }
+        }
 
         @JvmStatic
         fun findCommentAtCoordinate(rawX: Float, rawY: Float): String? {
             return instance?.findCommentAtCoordinateInternal(rawX, rawY)
+        }
+
+        @JvmStatic
+        fun getFocusedInputText(): String? {
+            return instance?.getFocusedInputTextInternal()
+        }
+
+        // 返回是否成功写入文本；返回 false 时由界面降级为“复制修正版”。
+        @JvmStatic
+        fun setFocusedInputText(text: String): Boolean {
+            return instance?.setFocusedInputTextInternal(text) ?: false
         }
     }
 }
@@ -208,3 +347,10 @@ internal data class TextNodeCandidate(
     val text: String,
     val bounds: Rect
 )
+
+// 无障碍服务三态：系统开关未开 → 开关已开但尚未连接 → 已连接可正常取词/纠错。
+enum class AccessibilityServiceState {
+    DISABLED,
+    CONNECTING,
+    CONNECTED
+}

@@ -28,7 +28,11 @@ data class WordDetail(
     val contextMeaning: String,
     val otherMeanings: List<String>,
     val simpleSynonym: String,
-    val usageNote: String
+    val usageNote: String,
+    // 同义词/反义词/词根词缀提示为可选扩展字段，默认空值以兼容旧缓存或模型漏字段。
+    val synonyms: List<String> = emptyList(),
+    val antonyms: List<String> = emptyList(),
+    val rootHint: String = ""
 )
 
 /**
@@ -42,14 +46,16 @@ data class CommentAnalysisResult(
 
 /**
  * 四六级单目标词造句题目（与 TikTok 语境无关，仅围绕目标词出题）。
- * sentencePattern 记录本次实际使用的句式类型，缺省为空串以兼容模型漏字段。
+ * sentencePattern 记录本次实际使用的句式类型，referenceAnswer 是本题标准英文参考译文；
+ * 两者缺省均为空串以兼容模型漏字段，批改时参考译文仅作参照而非唯一标准。
  */
 data class CetSentenceChallenge(
     val chineseSentence: String,
     val targetWord: String,
     val vocabHint: List<String>,
     val structureHint: String,
-    val sentencePattern: String = ""
+    val sentencePattern: String = "",
+    val referenceAnswer: String = ""
 )
 
 /**
@@ -75,6 +81,17 @@ data class CetEvaluation(
 }
 
 /**
+ * 输入框英文纠错结果：对应“翻译起来像 / 哪里怪了 / 修正版 / 一句话总结”四块内容。
+ * corrected 可能带 **加粗** 标记或为“无需修改”，由 UI 渲染与写回时处理；字段缺失由解析层做空值兜底。
+ */
+data class InputCorrection(
+    val literalReading: String,
+    val literalNotes: List<String>,
+    val corrected: String,
+    val summary: String = ""
+)
+
+/**
  * 面向 UI 的统一错误类型：message 已是可直接展示的中文原因，UI 只需要提供“重试”。
  */
 class DeepSeekApiException(message: String) : Exception(message)
@@ -90,9 +107,13 @@ class DeepSeekApiException(message: String) : Exception(message)
 object DeepSeekApiClient {
 
     private const val TAG = "DeepSeekApiClient"
+    // 批改需要同题同答评分稳定，单独使用更低温度；其余接口保持原有 0.3 不变（如出题需要句式多样性）。
+    private const val DEFAULT_TEMPERATURE = 0.3
+    private const val EVALUATION_TEMPERATURE = 0.1
     private const val MAX_KEY_WORDS = 4
     private const val MAX_OTHER_MEANINGS = 3
     private const val WORD_CACHE_MAX_ENTRIES = 100
+    private const val INPUT_CORRECTION_CACHE_MAX_ENTRIES = 100
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val gson = Gson()
@@ -112,13 +133,19 @@ object DeepSeekApiClient {
     // 键为“小写单词||小写原句”，保证同一语境下重复点击同一词直接命中缓存。
     private val wordDetailCache = LruCache<String, WordDetail>(WORD_CACHE_MAX_ENTRIES)
 
+    // 键为原文 trim 后小写：同一句反复轻点检测直接命中缓存，不重复请求、不重复计费。
+    private val inputCorrectionCache = LruCache<String, InputCorrection>(INPUT_CORRECTION_CACHE_MAX_ENTRIES)
+
     private const val WORD_DETAIL_JSON_SPEC =
         "{\"word\":\"原始单词或短语\"," +
             "\"phonetic\":\"/音标/\"," +
             "\"contextMeaning\":\"当前句子语境下的精准中文释义（带词性，如 adj. 耐心的）\"," +
             "\"otherMeanings\":[\"n. 病人\"]," +
             "\"simpleSynonym\":\"用简单基础英文解释该词，如 able to wait calmly\"," +
-            "\"usageNote\":\"简明用法或俚语点拨\"}"
+            "\"usageNote\":\"简明用法或俚语点拨\"," +
+            "\"synonyms\":[\"1-2个同义词或近义词\"]," +
+            "\"antonyms\":[\"1-2个反义词，没有就空数组\"]," +
+            "\"rootHint\":\"一句简短的词根词缀或记忆提示，没有就空字符串\"}"
 
     private const val WORD_DETAIL_REQUIREMENTS =
         "phonetic 使用国际音标并以 / / 包裹；" +
@@ -126,7 +153,11 @@ object DeepSeekApiClient {
             "otherMeanings 给出该词在日常和四级考试中的其他高频常用义，最多 2 到 3 个，" +
             "每个为“词性 + 简洁中文释义”，若该词确实只有一个常见意思则返回空数组 []；" +
             "simpleSynonym 用简单的基础英文单词或短语解释该词，帮助建立英英直连；" +
-            "usageNote 给出简明的用法或俚语点拨。"
+            "usageNote 给出简明的用法或俚语点拨；" +
+            "synonyms 给出与当前语境义最接近的 1 到 2 个同义词或近义词，最多 2 个，没有就给空数组 []；" +
+            "antonyms 给出 1 到 2 个常见反义词，最多 2 个，没有就给空数组 []；" +
+            "rootHint 给一句简短的词根词缀或记忆提示，不超过 30 个汉字，没有就给空字符串 \"\"；" +
+            "不要为了凑字段编造同义词、反义词或词根，不确定就给空。"
 
     private const val COMMENT_SYSTEM_PROMPT =
         "你是面向中文母语者的英语学习助手，擅长解析 TikTok 评论区的英文口语。请分析用户给出的英文句子，" +
@@ -175,12 +206,13 @@ object DeepSeekApiClient {
             "5. 题干要自然、像真题，不要为了用目标词硬塞。\n" +
             "\n" +
             "只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外解释。JSON 结构必须严格为：\n" +
-            "{\"chineseSentence\":\"中文题目\",\"targetWord\":\"目标单词\",\"sentencePattern\":\"本次实际使用的句式类型\",\"vocabHint\":[\"除目标词外的辅助核心词汇或短语1\",\"辅助核心词汇或短语2\"],\"structureHint\":\"按英文顺译语序拆分的语序骨架提示，用 ... 表示待填成分\"}\n" +
+            "{\"chineseSentence\":\"中文题目\",\"targetWord\":\"目标单词\",\"sentencePattern\":\"本次实际使用的句式类型\",\"referenceAnswer\":\"该中文题目的标准英文参考译文\",\"vocabHint\":[\"除目标词外的辅助核心词汇或短语1\",\"辅助核心词汇或短语2\"],\"structureHint\":\"按英文顺译语序拆分的语序骨架提示，用 ... 表示待填成分\"}\n" +
             "\n" +
             "要求：\n" +
             "- vocabHint 给出除目标词外 2 到 3 个辅助核心词汇或短语提示。\n" +
             "- structureHint 用英文语序骨架展示句子结构，例如 Some people believe that ... while others argue that ...。\n" +
-            "- sentencePattern 必须与 user prompt 给的“本次句式类型”一致。"
+            "- sentencePattern 必须与 user prompt 给的“本次句式类型”一致。\n" +
+            "- referenceAnswer 给出该中文题目的标准英文参考译文，必须自然用上 targetWord，符合四六级高分书面表达。"
 
     // 造句批改使用固定教师提示词：不拼接任何动态内容，保证每次请求的 system 前缀完全一致，
     // 以利于 DeepSeek 上下文前缀缓存；目标词/题目/学生答案只放在 user prompt。
@@ -208,9 +240,54 @@ object DeepSeekApiClient {
             "- summary 用一句中文，抓最核心 1-2 个错误点，不要重复 literalNotes 的完整内容。\n" +
             "- 除上述字段外不要输出任何内容。\n" +
             "\n" +
+            "参考译文规则：\n" +
+            "1. user prompt 里的“参考译文”只是参照，不是唯一标准答案。\n" +
+            "2. 用户答案语法正确、意思准确、搭配自然，就应给高分（意思 4、逻辑 3、地道 2-3）；不要因为存在另一种更地道的写法就扣地道度。\n" +
+            "3. 只有明显中式、生硬、搭配错误才扣地道度；自然可接受的变体地道度不低于 2。\n" +
+            "4. corrected 只在用户答案有错时给出；用户答案已正确但和参考译文不同时，corrected 写“无需修改”，不要强行改成参考译文。\n" +
+            "5. modelAnswer 应是 corrected 的自然升级版，保持与 corrected 一致；corrected 为“无需修改”时，modelAnswer 给一个同义自然变体即可，不能反过来扣分。\n" +
+            "6. 同一道题同一答案的评分应稳定，不要这次 7 分下次 9 分。\n" +
+            "\n" +
             "特殊情况：全对时 literalNotes 返回 []，corrected 写“无需修改”，summary 写一句确认全对的话。用了拼音或空着时按中文意图补全，corrected 里用 **加粗** 标出补的词。\n" +
             "\n" +
             "现在请按以上规则批改我接下来发给你的“目标单词 + 中文题目 + 我写的英文”。只输出 JSON，不要额外解释。"
+
+    // 输入框纠错使用固定教师提示词：不拼接任何动态内容，保证每次请求的 system 前缀一致以利于前缀缓存。
+    private const val INPUT_CORRECT_SYSTEM_PROMPT = """你是我的英语纠错老师。用户会发给你一句他自己写的英文（可能来自评论区、聊天或日常写作）。你要用中文批改，重点是“中文语义回译 + 哪里怪了 + 修正版 + 一句话总结”。不要评分，不要给满分例句。
+
+【批改输出】
+1. 翻译起来像：把用户写的英文按“翻译起来像什么”逐字翻回中文，要有画面感，暴露时间感、主谓搭配、词性、介词、单复数、助动词、固定搭配等错位。
+2. 哪里怪了：逐条指出具体问题，不要只说“语法错”。要说明为什么翻译起来会变成那个意思。
+3. 修正版：保留用户原来的句子骨架和意思，只改错的地方，改动处用 **加粗** 标出；无需修改时写“无需修改”。
+4. 一句话总结：抓住最核心的 1—2 个错误点。
+
+【检查重点】时态/时间感错位、拼写和过去式、主谓搭配、介词画面感、-ed/-ing 情感形容词混淆、可数名词单复数、动词搭配、very 乱修饰动作、漏 be 动词或助动词、冠词漏用/误用、三单、双动词、形容词/副词混淆、比较级、连词逻辑冲突、逗号连接两个完整句、there be/have 混用、代词格、固定搭配、情态动词后接原形、句子缺主语、大小写和标点、时间/地点介词、完成时/进行时误用、被动漏 be、从句语序、冗余中式直译。每条都要用“翻译起来像什么”的方式解释，不要只列规则。
+
+【铁律】
+1. 禁用语法术语：严禁出现“一般过去时、及物动词、过去分词、定语从句、宾语补足语、主谓一致、介词搭配、非谓语动词、形容词性物主代词”等任何专业词。
+2. 不要用空洞的文学比喻；必须直接说出这个词在英文里的真实功能、空间画面或时间感。
+3. 强制从左到右逐字回译：按英文原顺序直译成中文，把“时间感断开、主语变歪、动作撞车、逻辑重复、空间穿帮、单复数裸奔、助动词缺失”的怪异感演出来。
+4. 回译写成“翻译起来像：……”的感觉，不要写“老外读起来像……”。
+5. 不要输出“老外更常这么说”之类的额外废话。
+6. 只纠错，不擅自改变用户的意思和语气；口语、俚语、缩写只要地道就不要改。
+
+【固定输出格式】只输出一个 JSON 对象，不要 Markdown 代码块或额外解释：
+{"literalReading":"‘翻译起来像：’后面那句完整的逐字回译","literalNotes":["1～3 条极短要点，点明错词的真实功能/空间画面以及怎么改"],"corrected":"修正版完整英文，保留原句骨架只改错处，改动处用 **加粗** 标出；无需修改写‘无需修改’","summary":"一句话总结，抓最核心的 1—2 个错误点"}
+- literalReading 与 literalNotes 全部大白话，禁语法术语。
+- literalNotes 最多 3 条，每条要短。
+- corrected 必须是完整英文句子。
+- summary 不要重复 literalNotes 的完整内容。
+
+【特殊情况】
+- 全对时：literalReading 简短回译并确认画面完全对上，literalNotes 返回 []，corrected 写“无需修改”，summary 写一句确认全对的话。
+- 用户用了拼音或中文混写：按中文意图补全英文，在 corrected 里用 **加粗** 标出补的词。
+
+【示例】
+用户英文：i is happness,becausd i finished my homework.
+返回 JSON：
+{"literalReading":"翻译起来像：我现在是开心的，因为我昨天完成了作业。","literalNotes":["is 是给 he、she、it 的，I 要配 am。","happness 不是一个词；“幸福”是 happiness，这里说“我很开心”要用 happy。","becausd 拼错了，because 才是“因为”。"],"corrected":"I **am** **happy** **because** I finished my homework.","summary":"核心就两个：I 配 am，开心用 happy。"}
+
+现在请按以上规则纠错我接下来发给你的英文。只输出 JSON，不要额外解释。"""
 
     /**
      * 在 Application/Service 启动时注入 Context，供读取 SharedPreferences 中的 API Key 使用。
@@ -318,6 +395,9 @@ object DeepSeekApiClient {
             structureHint = json.requireString("structureHint"),
             sentencePattern = json.firstNonBlankString(
                 listOf("sentencePattern", "pattern", "句式类型")
+            ),
+            referenceAnswer = json.firstNonBlankString(
+                listOf("referenceAnswer", "referenceTranslation", "参考译文")
             )
         )
     }
@@ -329,14 +409,18 @@ object DeepSeekApiClient {
         targetWord: String,
         chineseSentence: String,
         userEnglish: String,
+        referenceAnswer: String = "",
         apiKey: String = resolveApiKey()
     ): CetEvaluation = withContext(Dispatchers.IO) {
+        val referenceLine = referenceAnswer.trim().ifEmpty { "无" }
         val content = requestChatCompletion(
             apiKey = apiKey,
             systemPrompt = CET_EVALUATE_SYSTEM_PROMPT,
             userPrompt = "目标单词：${targetWord.trim()}\n" +
                 "中文题目：$chineseSentence\n" +
-                "用户英文翻译：${userEnglish.trim()}"
+                "参考译文：$referenceLine\n" +
+                "用户英文翻译：${userEnglish.trim()}",
+            temperature = EVALUATION_TEMPERATURE
         )
         val json = parseContentAsJson(content)
         parseCetEvaluation(json, userEnglish.trim())
@@ -376,6 +460,48 @@ object DeepSeekApiClient {
             modelAnswer = json.firstNonBlankString(
                 listOf("modelAnswer", "modelSentence", "cetReference", "满分例句")
             ).ifBlank { "暂未获取到满分例句，请点击重试。" },
+            summary = json.firstNonBlankString(
+                listOf("summary", "oneLineSummary", "一句话总结")
+            )
+        )
+    }
+
+    /**
+     * 输入框英文纠错：返回逐字回译、问题要点、修正版与一句话总结。
+     * 命中 LruCache（键为原文 trim 后小写）时直接返回，不再发起网络请求。
+     */
+    suspend fun correctInputText(
+        text: String,
+        apiKey: String = resolveApiKey()
+    ): InputCorrection {
+        val cacheKey = text.trim().lowercase()
+        inputCorrectionCache.get(cacheKey)?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            val content = requestChatCompletion(
+                apiKey = apiKey,
+                systemPrompt = INPUT_CORRECT_SYSTEM_PROMPT,
+                userPrompt = "用户英文：${text.trim()}"
+            )
+            val json = parseContentAsJson(content)
+            val correction = parseInputCorrection(json)
+            inputCorrectionCache.put(cacheKey, correction)
+            correction
+        }
+    }
+
+    // 兼容解析纠错结果：字段缺失给空值不崩溃，别名覆盖模型常见改名，literalNotes 最多保留 3 条。
+    private fun parseInputCorrection(json: JsonObject): InputCorrection {
+        return InputCorrection(
+            literalReading = json.firstNonBlankString(
+                listOf("literalReading", "literalBackTranslation", "逐字回译")
+            ),
+            literalNotes = json.stringListOrSingle(
+                listOf("literalNotes", "notes", "要点")
+            ).take(3),
+            corrected = json.firstNonBlankString(
+                listOf("corrected", "correctedVersion", "修正版")
+            ),
             summary = json.firstNonBlankString(
                 listOf("summary", "oneLineSummary", "一句话总结")
             )
@@ -446,7 +572,8 @@ object DeepSeekApiClient {
     private fun requestChatCompletion(
         apiKey: String,
         systemPrompt: String,
-        userPrompt: String
+        userPrompt: String,
+        temperature: Double = DEFAULT_TEMPERATURE
     ): String {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -457,7 +584,7 @@ object DeepSeekApiClient {
             .url(DeepSeekConfig.BASE_URL + DeepSeekConfig.CHAT_COMPLETIONS_PATH)
             .header("Authorization", "Bearer $trimmedKey")
             .header("Content-Type", "application/json")
-            .post(buildRequestBody(systemPrompt, userPrompt))
+            .post(buildRequestBody(systemPrompt, userPrompt, temperature))
             .build()
 
         val response = try {
@@ -499,11 +626,11 @@ object DeepSeekApiClient {
         }
     }
 
-    private fun buildRequestBody(systemPrompt: String, userPrompt: String) =
+    private fun buildRequestBody(systemPrompt: String, userPrompt: String, temperature: Double) =
         // response_format=json_object 要求提示词里出现 json 字样，上面两个系统提示词均已包含“JSON”。
         JsonObject().apply {
             addProperty("model", DeepSeekConfig.MODEL_NAME)
-            addProperty("temperature", 0.3)
+            addProperty("temperature", temperature)
             add("response_format", JsonObject().apply { addProperty("type", "json_object") })
             add(
                 "messages",
@@ -571,7 +698,17 @@ object DeepSeekApiClient {
             contextMeaning = json.requireString("contextMeaning"),
             otherMeanings = json.stringList("otherMeanings").take(MAX_OTHER_MEANINGS),
             simpleSynonym = json.optTrimmedString("simpleSynonym"),
-            usageNote = json.optTrimmedString("usageNote")
+            usageNote = json.optTrimmedString("usageNote"),
+            // 兼容别名与单字符串形态，缺失时返回空值；每个列表最多保留 2 条，rootHint 最多 30 字。
+            synonyms = json.stringListOrSingle(
+                listOf("synonyms", "synonym", "同义词")
+            ).take(2),
+            antonyms = json.stringListOrSingle(
+                listOf("antonyms", "antonym", "反义词")
+            ).take(2),
+            rootHint = json.firstNonBlankString(
+                listOf("rootHint", "root", "etymology", "词根词缀")
+            ).take(30)
         )
     }
 

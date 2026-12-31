@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -60,6 +61,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.floatingdict.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.delay
 
 // 主界面改为“背词卡片 ↔ 四六级造句”左右翻页双卡片结构，当前学习词由 HomeStudyState 共享。
 class MainActivity : ComponentActivity() {
@@ -126,8 +128,11 @@ private fun TopConfigCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var hasAccessibilityPermission by remember {
-        mutableStateOf(CommentAccessibilityService.isServiceEnabled())
+    var accessibilityState by remember {
+        mutableStateOf(CommentAccessibilityService.getServiceState(context))
+    }
+    var ignoringBatteryOptimizations by remember {
+        mutableStateOf(context.isIgnoringBatteryOptimizations())
     }
     var hasNotificationPermission by remember {
         mutableStateOf(context.hasNotificationPermission())
@@ -137,17 +142,26 @@ private fun TopConfigCard(modifier: Modifier = Modifier) {
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
-        // 用户从系统权限页返回时重新读取，确保两个权限状态实时刷新。
+        // 用户从系统权限页返回时重新读取，确保各权限状态实时刷新。
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
-                hasAccessibilityPermission = CommentAccessibilityService.isServiceEnabled()
+                accessibilityState = CommentAccessibilityService.getServiceState(context)
+                ignoringBatteryOptimizations = context.isIgnoringBatteryOptimizations()
                 hasNotificationPermission = context.hasNotificationPermission()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // 开关已开但服务尚未连上时轮询，等 onServiceConnected 后自动切到“已连接”，不要求用户重开。
+    LaunchedEffect(accessibilityState) {
+        while (accessibilityState == AccessibilityServiceState.CONNECTING) {
+            delay(500)
+            accessibilityState = CommentAccessibilityService.getServiceState(context)
         }
     }
 
@@ -173,10 +187,21 @@ private fun TopConfigCard(modifier: Modifier = Modifier) {
                 onOpenSettings = { openOverlayPermissionSettings(context) }
             )
             Spacer(modifier = Modifier.height(8.dp))
-            PermissionStatusRow(
-                title = "无障碍服务",
-                granted = hasAccessibilityPermission,
+            AccessibilityStatusRow(
+                state = accessibilityState,
                 onOpenSettings = { openAccessibilitySettings(context) }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            BatteryOptimizationRow(
+                ignoring = ignoringBatteryOptimizations,
+                onRequestWhitelist = { requestIgnoreBatteryOptimizations(context) }
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "澎湃 OS / MIUI 防断连：设置 → 应用设置 → 应用管理 → 悬浮词典 → 省电策略选「无限制」，" +
+                    "并在「自启动」里允许自启动；最近任务界面下拉锁定本 App，减少无障碍服务被系统清理。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             HorizontalDivider(
@@ -307,6 +332,112 @@ private fun PermissionStatusRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
         ) {
             Text(text = if (granted) "去设置" else "去开启")
+        }
+    }
+}
+
+// 无障碍服务三态展示：未开启引导去设置；开关已开但服务未连上时提示“正在连接”，不提示重开。
+@Composable
+private fun AccessibilityStatusRow(
+    state: AccessibilityServiceState,
+    onOpenSettings: () -> Unit
+) {
+    val statusColor = when (state) {
+        AccessibilityServiceState.CONNECTED -> Color(0xFF2E7D32)
+        AccessibilityServiceState.CONNECTING -> Color(0xFFF9A825)
+        AccessibilityServiceState.DISABLED -> MaterialTheme.colorScheme.error
+    }
+    val statusText = when (state) {
+        AccessibilityServiceState.CONNECTED -> "已开启"
+        AccessibilityServiceState.CONNECTING -> "无障碍正在连接，请稍候"
+        AccessibilityServiceState.DISABLED -> "未开启"
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(statusColor)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = "无障碍服务", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = statusColor,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        OutlinedButton(
+            onClick = onOpenSettings,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Text(text = if (state == AccessibilityServiceState.DISABLED) "去开启" else "去设置")
+        }
+    }
+}
+
+@Composable
+private fun BatteryOptimizationRow(
+    ignoring: Boolean,
+    onRequestWhitelist: () -> Unit
+) {
+    val statusColor = if (ignoring) Color(0xFF2E7D32) else Color(0xFFF9A825)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(statusColor)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = "省电白名单", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = if (ignoring) "已忽略电池优化" else "未加入白名单，无障碍可能被系统频繁断开",
+                style = MaterialTheme.typography.labelSmall,
+                color = statusColor,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        if (!ignoring) {
+            OutlinedButton(
+                onClick = onRequestWhitelist,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(text = "去设置")
+            }
+        }
+    }
+}
+
+private fun Context.isIgnoringBatteryOptimizations(): Boolean {
+    val powerManager = getSystemService(PowerManager::class.java) ?: return false
+    return powerManager.isIgnoringBatteryOptimizations(packageName)
+}
+
+private fun requestIgnoreBatteryOptimizations(context: Context) {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri)
+    try {
+        context.startActivity(requestIntent)
+    } catch (error: Exception) {
+        // 个别 ROM 不支持直接弹请求框，退回到电池优化列表让用户手动勾选。
+        try {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (fallbackError: Exception) {
+            Toast.makeText(
+                context,
+                "无法打开电池优化设置，请手动在系统设置中允许",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 }

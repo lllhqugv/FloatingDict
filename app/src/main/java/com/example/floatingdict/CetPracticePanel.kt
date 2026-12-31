@@ -1,5 +1,6 @@
 package com.example.floatingdict
 
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -44,6 +45,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
 
 /**
  * 单个目标词的造句实战会话状态：题目缓存、草稿、批改结果与提示展开状态。
@@ -83,6 +85,10 @@ class CetPracticeController {
     private val inFlightWords = HashSet<String>()
     // 最近使用过的句式类型（会话级记录，最多保留最近 5 次），用于连续出题去重。
     private val recentSentencePatterns = ArrayDeque<String>()
+    // 批改结果缓存：key 为 hash(目标词 + 中文题目 + 归一化用户答案)，同一答案重复提交直接复用。
+    private val evaluationCache = HashMap<String, CetEvaluation>()
+    // 上一轮满分例句缓存：key 为 hash(目标词 + 中文题目)，用于照抄 modelAnswer 时本地直接给 10/10。
+    private val lastModelAnswerByQuestion = HashMap<String, String>()
 
     fun sessionFor(word: String): CetWordSession? {
         val key = normalizeWordKey(word)
@@ -161,6 +167,7 @@ class CetPracticeController {
 
     /**
      * 提交批改：草稿保存在 session 中，翻页回来后仍可重试或查看上次批改结果。
+     * 同一题同一答案命中批改缓存直接复用；答案与上一轮满分例句一致时本地直接返回 10/10，均不调用 API。
      */
     fun submitEvaluation(word: String) {
         val key = normalizeWordKey(word)
@@ -169,19 +176,55 @@ class CetPracticeController {
         val answer = session.userEnglish.trim()
         if (answer.isEmpty() || session.evaluationLoading) return
 
+        val targetWord = challenge.targetWord.ifBlank { key }
+        val questionKey = cacheHash(targetWord, challenge.chineseSentence)
+        val answerKey = cacheHash(
+            targetWord,
+            challenge.chineseSentence,
+            normalizeAnswerForCompare(answer)
+        )
+
+        val cachedResult = synchronized(lock) {
+            evaluationCache[answerKey]?.let { cached ->
+                Log.d(TAG, "evaluation cache hit=true, source=resultCache")
+                return@synchronized cached
+            }
+            val lastModelAnswer = lastModelAnswerByQuestion[questionKey]
+            if (lastModelAnswer != null &&
+                normalizeAnswerForCompare(lastModelAnswer) == normalizeAnswerForCompare(answer)
+            ) {
+                val perfect = buildPerfectEvaluation(lastModelAnswer)
+                evaluationCache[answerKey] = perfect
+                Log.d(TAG, "evaluation cache hit=true, source=modelAnswerMatch")
+                return@synchronized perfect
+            }
+            null
+        }
+        if (cachedResult != null) {
+            session.evaluation = cachedResult
+            session.evaluationError = null
+            return
+        }
+        Log.d(TAG, "evaluation cache hit=false, source=api")
+
         session.evaluationLoading = true
         session.evaluationError = null
         scope.launch {
             try {
                 val result = DeepSeekApiClient.evaluateCetTranslation(
-                    targetWord = challenge.targetWord.ifBlank { key },
+                    targetWord = targetWord,
                     chineseSentence = challenge.chineseSentence,
-                    userEnglish = answer
+                    userEnglish = answer,
+                    referenceAnswer = challenge.referenceAnswer
                 )
                 synchronized(lock) {
-                    // 换题后旧的批改结果不能回填到新题目上。
+                    // 换题后旧的批改结果不能回填到新题目上，也不写入旧题缓存。
                     if (session.challenge === challenge) {
                         session.evaluation = result
+                        evaluationCache[answerKey] = result
+                        if (result.modelAnswer.isNotBlank()) {
+                            lastModelAnswerByQuestion[questionKey] = result.modelAnswer
+                        }
                     }
                 }
             } catch (error: CancellationException) {
@@ -207,6 +250,8 @@ class CetPracticeController {
             sessions.clear()
             inFlightWords.clear()
             recentSentencePatterns.clear()
+            evaluationCache.clear()
+            lastModelAnswerByQuestion.clear()
         }
     }
 
@@ -249,6 +294,52 @@ private fun normalizeWordKey(word: String): String = word.trim().lowercase()
 
 // 最近使用句式类型的保留数量：至少保留最近 5 次，保证新选类型与最近 5 次不重复。
 private const val RECENT_SENTENCE_PATTERN_LIMIT = 5
+
+private const val TAG = "CetPracticeController"
+
+// 归一化用于答案比对：忽略大小写、全部标点，并把连续空白压缩为单个空格。
+private fun normalizeAnswerForCompare(raw: String): String {
+    val lowered = raw.trim().lowercase()
+    val builder = StringBuilder(lowered.length)
+    var pendingSpace = false
+    for (ch in lowered) {
+        if (ch.isLetterOrDigit()) {
+            if (pendingSpace && builder.isNotEmpty()) {
+                builder.append(' ')
+            }
+            builder.append(ch)
+            pendingSpace = false
+        } else {
+            pendingSpace = true
+        }
+    }
+    return builder.toString()
+}
+
+// 会话级缓存 key：统一 trim + lowercase 后用 || 拼接并取 SHA-256，避免长文本直接做 key。
+private fun cacheHash(vararg parts: String): String {
+    val raw = parts.joinToString("||") { it.trim().lowercase() }
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(raw.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { byte ->
+        (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+    }
+}
+
+// 用户答案与上一轮满分例句一致时的本地满分结果，不占用 API 调用。
+private fun buildPerfectEvaluation(modelAnswer: String): CetEvaluation {
+    val trimmedModel = modelAnswer.trim()
+    return CetEvaluation(
+        meaningScore = 4,
+        logicScore = 3,
+        naturalScore = 3,
+        literalReading = "翻译起来像：$trimmedModel（与上一轮满分例句一致，画面完全对上，无需修改。）",
+        literalNotes = emptyList(),
+        corrected = "无需修改",
+        modelAnswer = trimmedModel,
+        summary = "与上一轮满分例句一致，表达自然准确，满分。"
+    )
+}
 
 /**
  * 四六级单目标词造句实战面板：悬浮词卡第 2 页与主界面 Tab 2 共用。
@@ -584,9 +675,10 @@ private fun CetEvaluationCard(evaluation: CetEvaluation) {
 /**
  * 渲染修正版里的 **加粗** 标记：保留原字符串，只把成对 ** 之间的内容设为粗体，
  * 遗漏闭合标记时按普通文本展示剩余内容，避免吞字。
+ * internal 供输入纠错卡片（InputCorrectionCard）共用同一套渲染逻辑。
  */
 @Composable
-private fun BoldMarkedText(text: String, style: TextStyle) {
+internal fun BoldMarkedText(text: String, style: TextStyle) {
     val annotated = remember(text) { buildBoldMarkedString(text) }
     Text(
         text = annotated,

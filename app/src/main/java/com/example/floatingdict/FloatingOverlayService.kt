@@ -26,7 +26,9 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.compose.runtime.Composable
 import com.example.floatingdict.ui.theme.MyApplicationTheme
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -169,6 +171,7 @@ class FloatingOverlayService : Service() {
         var dragStartY = params.y
         var touchDownRawX = 0f
         var touchDownRawY = 0f
+        var touchDownTime = 0L
 
         view.setOnTouchListener { touchedView, event ->
             when (event.actionMasked) {
@@ -178,6 +181,7 @@ class FloatingOverlayService : Service() {
                     dragStartY = params.y
                     touchDownRawX = event.rawX
                     touchDownRawY = event.rawY
+                    touchDownTime = event.eventTime
                     true
                 }
 
@@ -199,7 +203,16 @@ class FloatingOverlayService : Service() {
                     // 松手瞬间记录屏幕绝对坐标，再按松手位置吸附到左/右最近边缘。
                     lastReleasePoint.set(event.rawX, event.rawY)
                     snapBallToNearestEdge(event.rawX)
-                    handleCommentCapture(event.rawX, event.rawY)
+                    // 轻点（位移小且按下到松开短）走输入框纠错，其余保持原有拖拽取词逻辑。
+                    val movedDistance = hypot(event.rawX - touchDownRawX, event.rawY - touchDownRawY)
+                    val pressedDuration = event.eventTime - touchDownTime
+                    val isTap = movedDistance < dpToPx(TAP_MAX_DISTANCE_DP) &&
+                        pressedDuration in 0 until TAP_MAX_DURATION_MS
+                    if (isTap) {
+                        handleInputCheck()
+                    } else {
+                        handleCommentCapture(event.rawX, event.rawY)
+                    }
                     true
                 }
 
@@ -235,13 +248,27 @@ class FloatingOverlayService : Service() {
         windowManager.updateViewLayout(view, params)
     }
 
+    // 三态判断：开关未开引导去开启；开关已开但服务还没连上只提示“正在连接”，不要求用户重开。
+    private fun ensureAccessibilityReady(): Boolean {
+        return when (CommentAccessibilityService.getServiceState(this)) {
+            AccessibilityServiceState.CONNECTED -> true
+            AccessibilityServiceState.CONNECTING -> {
+                Toast.makeText(this, "无障碍正在连接，请稍候再试", Toast.LENGTH_SHORT).show()
+                false
+            }
+            AccessibilityServiceState.DISABLED -> {
+                Toast.makeText(
+                    this,
+                    "请先回 App 开启无障碍抓词权限",
+                    Toast.LENGTH_SHORT
+                ).show()
+                false
+            }
+        }
+    }
+
     private fun handleCommentCapture(rawX: Float, rawY: Float) {
-        if (!CommentAccessibilityService.isServiceEnabled()) {
-            Toast.makeText(
-                this,
-                "请先回 App 开启无障碍抓词权限",
-                Toast.LENGTH_SHORT
-            ).show()
+        if (!ensureAccessibilityReady()) {
             return
         }
 
@@ -266,7 +293,81 @@ class FloatingOverlayService : Service() {
         showWordCard(commentText)
     }
 
+    // 轻点悬浮球：读取当前聚焦输入框文本，校验通过后弹出输入纠错卡片。
+    private fun handleInputCheck() {
+        if (!ensureAccessibilityReady()) {
+            return
+        }
+
+        // 无障碍节点可能中途失效，统一降级为“未读取到”提示而不是崩溃。
+        val inputText = try {
+            CommentAccessibilityService.getFocusedInputText()
+        } catch (error: Exception) {
+            Log.e(TAG, "读取聚焦输入框失败", error)
+            null
+        }
+        // 未聚焦输入框、输入框为空、或没有英文字母时只提示，不发网络请求。
+        if (inputText.isNullOrBlank() || !containsEnglishLetter(inputText)) {
+            Toast.makeText(this, "先点进输入框写句英文", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        ballView?.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        showInputCorrectionCard(inputText)
+    }
+
+    private fun containsEnglishLetter(text: String): Boolean {
+        return text.any { it in 'a'..'z' || it in 'A'..'Z' }
+    }
+
+    private fun showInputCorrectionCard(originalText: String) {
+        showOverlayCard {
+            InputCorrectionCard(
+                originalText = originalText,
+                onClose = { hideWordCard() },
+                onWriteText = { newText ->
+                    try {
+                        CommentAccessibilityService.setFocusedInputText(newText)
+                    } catch (error: Exception) {
+                        Log.e(TAG, "写回输入框失败", error)
+                        false
+                    }
+                }
+            )
+        }
+    }
+
     private fun showWordCard(commentText: String) {
+        showOverlayCard {
+            WordCardContent(
+                commentText = commentText,
+                onClose = { hideWordCard() },
+                onOpenMainApp = {
+                    // 缺 Key 时词卡只能给出配置指引，真正的修改入口在主界面。
+                    hideWordCard()
+                    val intent = Intent(
+                        this@FloatingOverlayService,
+                        MainActivity::class.java
+                    ).apply {
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        )
+                    }
+                    startActivity(intent)
+                },
+                onSpeak = { text -> ttsManager.speak(text) },
+                onSaveWord = { detail, originalSentence ->
+                    savedWordRepository.saveOrUpdate(detail, originalSentence)
+                },
+                onPracticePageActive = { active -> setCardFocusable(active) }
+            )
+        }
+    }
+
+    // 词卡与输入纠错卡片共用的遮罩 + 底部卡片窗口；卡片始终 FLAG_NOT_FOCUSABLE，不抢输入焦点、不收起键盘。
+    private fun showOverlayCard(content: @Composable () -> Unit) {
         if (!Settings.canDrawOverlays(this)) return
         hideWordCard()
 
@@ -312,30 +413,7 @@ class FloatingOverlayService : Service() {
         // ComposeView 必须由 Activity 或自定义 LifecycleOwner 支撑，OverlayComposeView 负责这一点。
         val composeView = OverlayComposeView(this) {
             MyApplicationTheme(dynamicColor = false) {
-                WordCardContent(
-                    commentText = commentText,
-                    onClose = { hideWordCard() },
-                    onOpenMainApp = {
-                        // 缺 Key 时词卡只能给出配置指引，真正的修改入口在主界面。
-                        hideWordCard()
-                        val intent = Intent(
-                            this@FloatingOverlayService,
-                            MainActivity::class.java
-                        ).apply {
-                            addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
-                            )
-                        }
-                        startActivity(intent)
-                    },
-                    onSpeak = { text -> ttsManager.speak(text) },
-                    onSaveWord = { detail, originalSentence ->
-                        savedWordRepository.saveOrUpdate(detail, originalSentence)
-                    },
-                    onPracticePageActive = { active -> setCardFocusable(active) }
-                )
+                content()
             }
         }
 
@@ -456,5 +534,7 @@ class FloatingOverlayService : Service() {
         private const val CARD_SIDE_MARGIN_DP = 12
         private const val CARD_BOTTOM_MARGIN_DP = 18
         private const val CARD_HEIGHT_RATIO = 0.58f
+        private const val TAP_MAX_DISTANCE_DP = 12
+        private const val TAP_MAX_DURATION_MS = 400L
     }
 }

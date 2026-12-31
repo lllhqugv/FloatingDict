@@ -799,6 +799,40 @@ private fun WordDetailArea(
                         )
                     }
 
+                    // 同义词/反义词/词根词缀提示：只有存在任一内容时才显示整块，避免留空行。
+                    val hasRelationInfo = detail.synonyms.isNotEmpty() ||
+                        detail.antonyms.isNotEmpty() ||
+                        detail.rootHint.isNotBlank()
+                    if (hasRelationInfo) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (detail.synonyms.isNotEmpty()) {
+                                Text(
+                                    text = "同义词：" + detail.synonyms.joinToString("、"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                            if (detail.antonyms.isNotEmpty()) {
+                                Text(
+                                    text = "反义词：" + detail.antonyms.joinToString("、"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                            if (detail.rootHint.isNotBlank()) {
+                                Text(
+                                    text = "词根词缀：${detail.rootHint}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
                         onClick = {
